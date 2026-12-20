@@ -166,6 +166,45 @@
         "createdAt",
         "updatedAt"
       ]
+    },
+    "KeepNote": {
+      "title": "KeepNote",
+      "description": "Personal shopping sticky note and checklist synced in Firebase Firestore for the Keep workspace tab.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "title": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 120
+        },
+        "body": {
+          "type": "string",
+          "minLength": 0,
+          "maxLength": 2000
+        },
+        "color": {
+          "type": "string",
+          "enum": ["amber", "emerald", "sky", "rose", "slate"]
+        },
+        "pinned": {
+          "type": "boolean"
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": ["ownerId", "title", "body", "color", "pinned", "createdAt", "updatedAt"]
     }
   },
   "firestore": {
@@ -176,6 +215,10 @@
     "/users/{userId}/baskets/{basketId}": {
       "schema": { "$ref": "#/entities/UserBasket" },
       "description": "Personal saved budget baskets owned exclusively by userId."
+    },
+    "/users/{userId}/keepNotes/{noteId}": {
+      "schema": { "$ref": "#/entities/KeepNote" },
+      "description": "Personal Keep-style shopping notes owned exclusively by userId."
     },
     "/pricePool/{entryId}": {
       "schema": { "$ref": "#/entities/PricePoolEntry" },

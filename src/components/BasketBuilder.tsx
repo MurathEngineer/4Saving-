@@ -24,6 +24,8 @@ const UNITS: UnitType[] = ['kg', 'g', 'L', 'ml', 'adet', 'paket'];
 
 interface BasketBuilderProps {
   region: RegionConfig;
+  locationLabel: string;
+  searchRadiusKm: number;
   items: BasketItem[];
   budget: number;
   mode: OptimizationMode;
@@ -53,10 +55,13 @@ interface BasketBuilderProps {
   onLoadBasket: (basket: SavedBasketRecord) => void;
   onDeleteBasket: (basketId: string) => void;
   onGoToRoute: () => void;
+  onOpenLocationPicker: () => void;
 }
 
 export const BasketBuilder: React.FC<BasketBuilderProps> = ({
   region,
+  locationLabel,
+  searchRadiusKm,
   items,
   budget,
   mode,
@@ -86,6 +91,7 @@ export const BasketBuilder: React.FC<BasketBuilderProps> = ({
   onLoadBasket,
   onDeleteBasket,
   onGoToRoute,
+  onOpenLocationPicker,
 }) => {
   const [newName, setNewName] = useState('');
   const [newQty, setNewQty] = useState('1');
@@ -152,6 +158,23 @@ export const BasketBuilder: React.FC<BasketBuilderProps> = ({
                 <RefreshCw className="w-4 h-4" />
               )}
               {queryLoading ? 'Fiyatlar Sorgulanıyor...' : 'Canlı Fiyat Sorgula'}
+            </button>
+          </div>
+
+          {/* Active Search Location Strip */}
+          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#F7F8FA] border border-slate-200">
+            <div className="flex items-center gap-2 min-w-0 text-xs">
+              <MapPin className="w-4 h-4 text-emerald-600 shrink-0" />
+              <span className="text-slate-500 shrink-0">Arama Konumu:</span>
+              <span className="font-bold text-[#141619] truncate">{locationLabel}</span>
+              <span className="text-slate-400 font-mono-num shrink-0">({searchRadiusKm} km)</span>
+            </div>
+            <button
+              type="button"
+              onClick={onOpenLocationPicker}
+              className="text-xs font-semibold text-amber-800 hover:text-[#141619] underline decoration-dotted whitespace-nowrap shrink-0"
+            >
+              Haritadan Seç / Değiştir
             </button>
           </div>
 

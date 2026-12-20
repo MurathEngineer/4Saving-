@@ -4,6 +4,7 @@ import {
   AdvancedMarker,
   InfoWindow,
   Map as GoogleMap,
+  MapMouseEvent,
   Pin,
   useMap,
   useMapsLibrary,
@@ -204,6 +205,7 @@ const LocationSearchInput: React.FC<{
 const MapRouteEngine: React.FC<{
   region: RegionConfig;
   userLocation: { lat: number; lng: number };
+  searchRadiusKm: number;
   storeGroups: StoreAllocationGroup[];
   travelMode: TravelModeOption;
   searchTrigger: number;
@@ -213,6 +215,7 @@ const MapRouteEngine: React.FC<{
 }> = ({
   region,
   userLocation,
+  searchRadiusKm,
   storeGroups,
   travelMode,
   searchTrigger,
@@ -255,7 +258,7 @@ const MapRouteEngine: React.FC<{
       return;
     }
 
-    const searchKey = `${region.code}::${originKey}::${storesKey}::${searchTrigger}`;
+    const searchKey = `${region.code}::${originKey}::${searchRadiusKm}::${storesKey}::${searchTrigger}`;
     if (lastBranchSearchKeyRef.current === searchKey) return;
 
     let cancelled = false;
@@ -264,6 +267,7 @@ const MapRouteEngine: React.FC<{
 
     const { Place } = placesLib;
     const groupsSnapshot = storeGroupsRef.current.slice(0, 6);
+    const radiusMeters = Math.max(2000, Math.min(50000, searchRadiusKm * 1000));
 
     Promise.all(
       groupsSnapshot.map(async (group): Promise<DiscoveredStoreBranch | null> => {
@@ -273,7 +277,7 @@ const MapRouteEngine: React.FC<{
             fields: ['id', 'displayName', 'formattedAddress', 'location'],
             locationBias: {
               center: userLocation,
-              radius: 6000,
+              radius: radiusMeters,
             },
             maxResultCount: 1,
             language: region.language,
@@ -328,7 +332,7 @@ const MapRouteEngine: React.FC<{
     return () => {
       cancelled = true;
     };
-  }, [placesLib, region.code, region.language, region.defaultCity, originKey, storesKey, searchTrigger]);
+  }, [placesLib, region.code, region.language, region.defaultCity, originKey, searchRadiusKm, storesKey, searchTrigger]);
 
   // Step 2: Compute real multi-stop route using modern Routes API (Route.computeRoutes)
   const branchesKey = branches
@@ -491,8 +495,18 @@ export const RouteMapPanel: React.FC<{
   storeGroups: StoreAllocationGroup[];
   userLocation: { lat: number; lng: number };
   locationLabel: string;
+  searchRadiusKm: number;
   onUserLocationChange: (loc: { lat: number; lng: number }, label: string) => void;
-}> = ({ region, storeGroups, userLocation, locationLabel, onUserLocationChange }) => {
+  onOpenLocationPicker: () => void;
+}> = ({
+  region,
+  storeGroups,
+  userLocation,
+  locationLabel,
+  searchRadiusKm,
+  onUserLocationChange,
+  onOpenLocationPicker,
+}) => {
   const [travelMode, setTravelMode] = useState<TravelModeOption>('DRIVING');
   const [branches, setBranches] = useState<DiscoveredStoreBranch[]>([]);
   const [routeSummary, setRouteSummary] = useState<RouteSummary | null>(null);
@@ -600,6 +614,14 @@ export const RouteMapPanel: React.FC<{
             <div className="text-xs text-slate-600 flex items-center gap-2 min-w-0">
               <span className="font-semibold text-[#141619] shrink-0">Başlangıç:</span>
               <span className="truncate">{locationLabel}</span>
+              <span className="text-slate-400 font-mono-num shrink-0">({searchRadiusKm} km)</span>
+              <button
+                type="button"
+                onClick={onOpenLocationPicker}
+                className="text-amber-800 hover:text-[#141619] font-semibold underline decoration-dotted whitespace-nowrap shrink-0"
+              >
+                Konumu Değiştir
+              </button>
             </div>
 
             <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-xl">
@@ -642,12 +664,21 @@ export const RouteMapPanel: React.FC<{
                 gestureHandling="greedy"
                 streetViewControl={false}
                 mapTypeControl={false}
+                onClick={(ev: MapMouseEvent) => {
+                  const latLng = ev.detail?.latLng;
+                  if (!latLng) return;
+                  onUserLocationChange(
+                    { lat: latLng.lat, lng: latLng.lng },
+                    `Harita Konumu (${latLng.lat.toFixed(4)}, ${latLng.lng.toFixed(4)})`
+                  );
+                }}
                 internalUsageAttributionIds={['gmp_mcp_codeassist_v1_aistudio']}
                 className="w-full h-full"
               >
                 <MapRouteEngine
                   region={region}
                   userLocation={userLocation}
+                  searchRadiusKm={searchRadiusKm}
                   storeGroups={storeGroups}
                   travelMode={travelMode}
                   searchTrigger={searchTrigger}

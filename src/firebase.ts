@@ -25,10 +25,72 @@ import firebaseConfig from '../firebase-applet-config.json';
 import { BasketItem, PriceOffer, SavedBasketRecord, UnitType, UserProfileData } from './types';
 
 const app = initializeApp(firebaseConfig);
-export const db = getFirestore(app, firebaseConfig.firestoreDatabaseId);
+const configuredDbId = (firebaseConfig as { firestoreDatabaseId?: string }).firestoreDatabaseId;
+const firestoreDatabaseId: string =
+  typeof configuredDbId === 'string' && configuredDbId.length > 0
+    ? configuredDbId
+    : 'ai-studio-1e60d03a-ba77-4a8d-820c-888c5a3e6536';
+export const db = getFirestore(app, firestoreDatabaseId);
 export const auth = getAuth(app);
 
+export const WORKSPACE_SCOPES = [
+  'https://www.googleapis.com/auth/drive',
+  'https://www.googleapis.com/auth/spreadsheets',
+  'https://www.googleapis.com/auth/gmail.readonly',
+  'https://www.googleapis.com/auth/gmail.send',
+  'https://www.googleapis.com/auth/gmail.modify',
+  'https://www.googleapis.com/auth/calendar',
+  'https://www.googleapis.com/auth/calendar.events',
+  'https://www.googleapis.com/auth/meetings.space.created',
+  'https://www.googleapis.com/auth/meetings.space.readonly',
+  'https://www.googleapis.com/auth/forms.body',
+  'https://www.googleapis.com/auth/forms.responses.readonly',
+  'https://www.googleapis.com/auth/classroom.courses.readonly',
+  'https://www.googleapis.com/auth/classroom.announcements',
+  'https://www.googleapis.com/auth/contacts.readonly',
+  'https://www.googleapis.com/auth/tasks',
+  'https://www.googleapis.com/auth/presentations',
+  'https://www.googleapis.com/auth/documents',
+  'https://www.googleapis.com/auth/chat.spaces.readonly',
+  'https://www.googleapis.com/auth/chat.messages.readonly',
+  'https://www.googleapis.com/auth/chat.messages.create',
+] as const;
+
 const googleProvider = new GoogleAuthProvider();
+for (const scope of WORKSPACE_SCOPES) {
+  googleProvider.addScope(scope);
+}
+googleProvider.setCustomParameters({ prompt: 'consent select_account' });
+
+// In-memory OAuth access token cache only (never persisted to localStorage/sessionStorage)
+let cachedDriveAccessToken: string | null = null;
+let isSigningIn = false;
+
+export function getDriveAccessToken(): string | null {
+  return cachedDriveAccessToken;
+}
+
+export function clearDriveAccessToken(): void {
+  cachedDriveAccessToken = null;
+}
+
+export function isAuthSignInInProgress(): boolean {
+  return isSigningIn;
+}
+
+export async function authFetch(input: string, init: RequestInit = {}): Promise<Response> {
+  const user = auth.currentUser;
+  if (!user) {
+    throw new Error('Bu işlem için Google hesabınızla giriş yapmanız gerekiyor.');
+  }
+  const token = await user.getIdToken();
+  const headers = new Headers(init.headers);
+  headers.set('Authorization', `Bearer ${token}`);
+  if (init.body && !headers.has('Content-Type')) {
+    headers.set('Content-Type', 'application/json');
+  }
+  return fetch(input, { ...init, headers });
+}
 
 export enum OperationType {
   CREATE = 'create',
@@ -93,12 +155,20 @@ async function testConnection() {
 }
 void testConnection();
 
-export async function signInWithGoogle(): Promise<User> {
-  const result = await signInWithPopup(auth, googleProvider);
-  return result.user;
+export async function signInWithGoogle(): Promise<{ user: User; accessToken: string | null }> {
+  try {
+    isSigningIn = true;
+    const result = await signInWithPopup(auth, googleProvider);
+    const credential = GoogleAuthProvider.credentialFromResult(result);
+    cachedDriveAccessToken = credential?.accessToken ?? null;
+    return { user: result.user, accessToken: cachedDriveAccessToken };
+  } finally {
+    isSigningIn = false;
+  }
 }
 
 export async function signOutAccount(): Promise<void> {
+  cachedDriveAccessToken = null;
   await signOut(auth);
 }
 
@@ -379,6 +449,115 @@ export async function deleteCommunityPriceEntry(entryId: string): Promise<void> 
   const path = `pricePool/${cleanId}`;
   try {
     await deleteDoc(doc(db, 'pricePool', cleanId));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.DELETE, path);
+  }
+}
+
+export type KeepNoteColor = 'amber' | 'emerald' | 'sky' | 'rose' | 'slate';
+
+export interface KeepNoteRecord {
+  id: string;
+  ownerId: string;
+  title: string;
+  body: string;
+  color: KeepNoteColor;
+  pinned: boolean;
+  updatedAt: string;
+}
+
+const ALLOWED_NOTE_COLORS: KeepNoteColor[] = ['amber', 'emerald', 'sky', 'rose', 'slate'];
+
+export async function loadUserKeepNotes(uid: string): Promise<KeepNoteRecord[]> {
+  const path = `users/${uid}/keepNotes`;
+  try {
+    const q = query(
+      collection(db, 'users', uid, 'keepNotes'),
+      where('ownerId', '==', uid),
+      limit(30)
+    );
+    const snap = await getDocs(q);
+    return snap.docs
+      .map((d) => {
+        const data = d.data();
+        const rawColor = String(data.color || 'amber') as KeepNoteColor;
+        return {
+          id: d.id,
+          ownerId: String(data.ownerId || uid),
+          title: String(data.title || 'Adsız Not'),
+          body: String(data.body || ''),
+          color: ALLOWED_NOTE_COLORS.includes(rawColor) ? rawColor : 'amber',
+          pinned: Boolean(data.pinned),
+          updatedAt:
+            data.updatedAt && typeof data.updatedAt.toDate === 'function'
+              ? data.updatedAt.toDate().toISOString()
+              : new Date().toISOString(),
+        };
+      })
+      .sort((a, b) => Number(b.pinned) - Number(a.pinned) || b.updatedAt.localeCompare(a.updatedAt));
+  } catch (error) {
+    handleFirestoreError(error, OperationType.LIST, path);
+  }
+}
+
+export async function createUserKeepNote(
+  user: User,
+  input: { title: string; body: string; color: KeepNoteColor; regionCode: string; budget: number }
+): Promise<KeepNoteRecord> {
+  await ensureUserProfile(user, { regionCode: input.regionCode, defaultBudget: input.budget });
+  const noteId = sanitizeId(`note_${Date.now()}`);
+  const path = `users/${user.uid}/keepNotes/${noteId}`;
+  try {
+    const title = input.title.trim().slice(0, 120) || '4Sving Alışveriş Notu';
+    const body = input.body.trim().slice(0, 2000);
+    const color: KeepNoteColor = ALLOWED_NOTE_COLORS.includes(input.color) ? input.color : 'amber';
+
+    await setDoc(doc(db, 'users', user.uid, 'keepNotes', noteId), {
+      ownerId: user.uid,
+      title,
+      body,
+      color,
+      pinned: false,
+      createdAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+
+    return {
+      id: noteId,
+      ownerId: user.uid,
+      title,
+      body,
+      color,
+      pinned: false,
+      updatedAt: new Date().toISOString(),
+    };
+  } catch (error) {
+    handleFirestoreError(error, OperationType.CREATE, path);
+  }
+}
+
+export async function toggleUserKeepNotePin(
+  uid: string,
+  noteId: string,
+  pinned: boolean
+): Promise<void> {
+  const cleanId = sanitizeId(noteId);
+  const path = `users/${uid}/keepNotes/${cleanId}`;
+  try {
+    await updateDoc(doc(db, 'users', uid, 'keepNotes', cleanId), {
+      pinned,
+      updatedAt: serverTimestamp(),
+    });
+  } catch (error) {
+    handleFirestoreError(error, OperationType.UPDATE, path);
+  }
+}
+
+export async function deleteUserKeepNote(uid: string, noteId: string): Promise<void> {
+  const cleanId = sanitizeId(noteId);
+  const path = `users/${uid}/keepNotes/${cleanId}`;
+  try {
+    await deleteDoc(doc(db, 'users', uid, 'keepNotes', cleanId));
   } catch (error) {
     handleFirestoreError(error, OperationType.DELETE, path);
   }

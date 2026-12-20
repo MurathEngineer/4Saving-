@@ -62,6 +62,19 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    // Pillar 2: Validation Blueprint for KeepNote
+    function isValidKeepNote(data, userId) {
+      return data.keys().hasAll(['ownerId', 'title', 'body', 'color', 'pinned', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'body', 'color', 'pinned', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId == request.auth.uid && data.ownerId == userId && isValidId(data.ownerId)
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.body is string && data.body.size() <= 2000
+        && data.color is string && data.color in ['amber', 'emerald', 'sky', 'rose', 'slate']
+        && data.pinned is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
     // Pillar 2: Validation Blueprint for PricePoolEntry
     function isValidPricePoolEntry(data) {
       return data.keys().hasAll([
@@ -146,9 +159,42 @@ service cloud.firestore {
           && isValidId(basketId)
           && isOwner(userId);
       }
+
+      // Collection 3: User Keep Notes (Pillar 1 Master Gate + Action-Based Updates)
+      match /keepNotes/{noteId} {
+        allow get: if isValidId(userId) && isValidId(noteId) && isOwner(userId);
+        allow list: if isOwner(userId) && resource.data.ownerId == request.auth.uid;
+        allow create: if isVerified()
+          && isValidId(userId)
+          && isValidId(noteId)
+          && isOwner(userId)
+          && isValidKeepNote(incoming(), userId)
+          && incoming().createdAt == request.time
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId));
+        allow update: if isVerified()
+          && isValidId(userId)
+          && isValidId(noteId)
+          && isOwner(userId)
+          && isValidKeepNote(incoming(), userId)
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && exists(/databases/$(database)/documents/users/$(userId))
+          && (
+            // Action: Edit Note Content or Color
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'body', 'color', 'updatedAt']) ||
+            // Action: Pin / Unpin Note
+            incoming().diff(existing()).affectedKeys().hasOnly(['pinned', 'updatedAt'])
+          );
+        allow delete: if isVerified()
+          && isValidId(userId)
+          && isValidId(noteId)
+          && isOwner(userId);
+      }
     }
 
-    // Collection 3: Shared Regional Price Pool (Pillar 8 Query Enforcer)
+    // Collection 4: Shared Regional Price Pool (Pillar 8 Query Enforcer)
     match /pricePool/{entryId} {
       allow get: if isSignedIn() && isValidId(entryId) && resource.data.isPublic == true;
       allow list: if isSignedIn() && resource.data.isPublic == true;

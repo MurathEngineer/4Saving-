@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react';
 import { onAuthStateChanged, User } from 'firebase/auth';
 import {
   Database,
+  FolderOpen,
   Globe2,
   LogIn,
   LogOut,
@@ -12,17 +13,22 @@ import {
 import { GLOBAL_REGIONS, getRegionByCode } from './data/regions';
 import {
   auth,
-  contributePriceToPool,
-  deleteCommunityPriceEntry,
-  deleteUserBasket,
-  ensureUserProfile,
-  loadCommunityPricePool,
-  loadUserBaskets,
-  saveUserBasket,
+  clearDriveAccessToken,
+  getDriveAccessToken,
+  isAuthSignInInProgress,
   signInWithGoogle,
   signOutAccount,
-  updateUserPreferences,
 } from './firebase';
+import {
+  contributeSqlPriceOffer,
+  deleteSqlBasket,
+  deleteSqlPriceOffer,
+  listSqlBaskets,
+  listSqlPricePool,
+  saveSqlBasket,
+  syncSqlProfile,
+  updateSqlPreferences,
+} from './services/sqlApi';
 import {
   BasketItem,
   GroundedSource,
@@ -35,11 +41,47 @@ import { optimizeBasket } from './utils/optimizer';
 import { BasketBuilder } from './components/BasketBuilder';
 import { PricePoolPanel } from './components/PricePoolPanel';
 import { RouteMapPanel } from './components/RouteMapPanel';
+import { DrivePanel } from './components/DrivePanel';
+import { LocationPickerModal } from './components/LocationPickerModal';
 import { OfflineIndicator, PlayStoreModal, PWAInstallButton } from './components/PWAControls';
 
-type ActiveTab = 'basket' | 'pool' | 'route';
+type ActiveTab = 'basket' | 'pool' | 'route' | 'drive';
 
 const STORAGE_KEY_PREFIX = '4sving_state_v1_';
+const LOCATION_STORAGE_KEY = '4sving_location_v1';
+
+interface SavedLocationPreference {
+  regionCode: string;
+  lat: number;
+  lng: number;
+  label: string;
+  radiusKm: number;
+}
+
+function readSavedLocation(): SavedLocationPreference | null {
+  try {
+    const raw = localStorage.getItem(LOCATION_STORAGE_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<SavedLocationPreference>;
+    if (
+      typeof parsed.lat === 'number' &&
+      typeof parsed.lng === 'number' &&
+      typeof parsed.label === 'string' &&
+      parsed.label.trim().length > 0
+    ) {
+      return {
+        regionCode: typeof parsed.regionCode === 'string' ? parsed.regionCode : 'TR',
+        lat: parsed.lat,
+        lng: parsed.lng,
+        label: parsed.label,
+        radiusKm: typeof parsed.radiusKm === 'number' ? parsed.radiusKm : 5,
+      };
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
 
 export default function App() {
   const [regionCode, setRegionCode] = useState<string>(() => {
@@ -56,6 +98,10 @@ export default function App() {
   // Firebase Auth & Cloud State
   const [user, setUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
+  const [driveAccessToken, setDriveAccessToken] = useState<string | null>(() =>
+    getDriveAccessToken()
+  );
+  const [isSigningIn, setIsSigningIn] = useState(false);
   const [authError, setAuthError] = useState<string | null>(null);
   const [savedBaskets, setSavedBaskets] = useState<SavedBasketRecord[]>([]);
   const [savingBasket, setSavingBasket] = useState(false);
@@ -79,11 +125,25 @@ export default function App() {
   const [querySummaryNote, setQuerySummaryNote] = useState('');
   const [lastQueriedAt, setLastQueriedAt] = useState<string | null>(null);
 
-  // User Location State for Google Maps Routing
+  // User Location State for Price Search & Google Maps Routing (prompts on first launch)
+  const initialSavedLoc = useMemo(() => readSavedLocation(), []);
+  const [locationConfirmed, setLocationConfirmed] = useState<boolean>(() => Boolean(initialSavedLoc));
+  const [locationModalOpen, setLocationModalOpen] = useState<boolean>(() => !initialSavedLoc);
   const [userLocation, setUserLocation] = useState<{ lat: number; lng: number }>(
-    () => region.defaultCenter
+    () =>
+      initialSavedLoc && initialSavedLoc.regionCode === region.code
+        ? { lat: initialSavedLoc.lat, lng: initialSavedLoc.lng }
+        : region.defaultCenter
   );
-  const [locationLabel, setLocationLabel] = useState<string>(() => region.defaultCity);
+  const [locationLabel, setLocationLabel] = useState<string>(
+    () =>
+      initialSavedLoc && initialSavedLoc.regionCode === region.code
+        ? initialSavedLoc.label
+        : region.defaultCity
+  );
+  const [searchRadiusKm, setSearchRadiusKm] = useState<number>(
+    () => initialSavedLoc?.radiusKm ?? 5
+  );
 
   // Listen for Google Maps Demo Key quota events
   useEffect(() => {
@@ -92,10 +152,16 @@ export default function App() {
     return () => window.removeEventListener('gmp-quota-exceeded', handler);
   }, []);
 
-  // Subscribe to Firebase Auth state
+  // Subscribe to Firebase Auth state & clear in-memory Drive token on sign-out
   useEffect(() => {
     const unsub = onAuthStateChanged(auth, (u) => {
       setUser(u);
+      if (!u) {
+        clearDriveAccessToken();
+        setDriveAccessToken(null);
+      } else if (!isAuthSignInInProgress()) {
+        setDriveAccessToken(getDriveAccessToken());
+      }
       setAuthReady(true);
     });
     return unsub;
@@ -129,8 +195,15 @@ export default function App() {
       setCustomPlatforms([]);
       setActivePlatforms(region.platforms);
     }
-    setUserLocation(region.defaultCenter);
-    setLocationLabel(region.defaultCity);
+    const savedLoc = readSavedLocation();
+    if (savedLoc && savedLoc.regionCode === region.code) {
+      setUserLocation({ lat: savedLoc.lat, lng: savedLoc.lng });
+      setLocationLabel(savedLoc.label);
+      setSearchRadiusKm(savedLoc.radiusKm);
+    } else {
+      setUserLocation(region.defaultCenter);
+      setLocationLabel(region.defaultCity);
+    }
     setLiveOffers([]);
     setGroundedSources([]);
     setQuerySummaryNote('');
@@ -149,19 +222,37 @@ export default function App() {
     }
   }, [region.code, items, budget, customPlatforms]);
 
-  // Load user cloud profile, saved baskets, and regional community price pool when authenticated
+  // Load public regional community price pool from Cloud SQL
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const pool = await listSqlPricePool(region.code);
+        if (!cancelled) {
+          setCommunityOffers(pool);
+        }
+      } catch (err) {
+        console.error('Failed to load community price pool:', err);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [region.code]);
+
+  // Load authenticated user profile & saved baskets from Cloud SQL
   const userId = user?.uid ?? null;
   useEffect(() => {
     if (!authReady || !userId || !user) {
       setSavedBaskets([]);
-      setCommunityOffers([]);
       return;
     }
 
     let cancelled = false;
     (async () => {
       try {
-        const profile = await ensureUserProfile(user, {
+        const profile = await syncSqlProfile({
+          displayName: user.displayName || user.email?.split('@')[0] || '4Sving Kullanıcısı',
           regionCode: region.code,
           defaultBudget: region.defaultBudget,
         });
@@ -175,15 +266,11 @@ export default function App() {
           );
         }
 
-        const [baskets, pool] = await Promise.all([
-          loadUserBaskets(userId),
-          loadCommunityPricePool(region.code),
-        ]);
+        const baskets = await listSqlBaskets();
         if (cancelled) return;
         setSavedBaskets(baskets);
-        setCommunityOffers(pool);
       } catch (err) {
-        console.error('Failed to sync cloud data:', err);
+        console.error('Failed to sync account data:', err);
       }
     })();
 
@@ -223,19 +310,24 @@ export default function App() {
 
   const handleSignIn = async () => {
     setAuthError(null);
+    setIsSigningIn(true);
     try {
-      await signInWithGoogle();
+      const result = await signInWithGoogle();
+      setUser(result.user);
+      setDriveAccessToken(result.accessToken);
     } catch (err) {
       setAuthError(
         err instanceof Error ? err.message : 'Google hesabı ile giriş yapılamadı.'
       );
+    } finally {
+      setIsSigningIn(false);
     }
   };
 
   const handleSignOut = async () => {
     await signOutAccount();
+    setDriveAccessToken(null);
     setSavedBaskets([]);
-    setCommunityOffers([]);
   };
 
   const handleAddCustomPlatform = (platform: string) => {
@@ -245,7 +337,7 @@ export default function App() {
     setActivePlatforms((prev) => Array.from(new Set([...prev, platform])));
 
     if (user) {
-      void updateUserPreferences(user.uid, {
+      void updateSqlPreferences({
         displayName: user.displayName || '4Sving',
         regionCode: region.code,
         defaultBudget: budget,
@@ -274,6 +366,7 @@ export default function App() {
           culturalEdition: region.culturalEdition,
           currency: region.currency,
           city: locationLabel,
+          searchRadiusKm,
           platforms: activePlatforms,
           customQueryNote,
           items: items.map((i) => ({
@@ -310,12 +403,12 @@ export default function App() {
     if (!user) return;
     setSavingBasket(true);
     try {
-      await ensureUserProfile(user, { regionCode: region.code, defaultBudget: budget });
-      const created = await saveUserBasket(user.uid, {
+      const created = await saveSqlBasket({
         name,
         regionCode: region.code,
         budget,
         currency: region.currency,
+        locationLabel,
         items,
       });
       setSavedBaskets((prev) => [created, ...prev]);
@@ -329,7 +422,7 @@ export default function App() {
   const handleDeleteBasket = async (basketId: string) => {
     if (!user) return;
     try {
-      await deleteUserBasket(user.uid, basketId);
+      await deleteSqlBasket(basketId);
       setSavedBaskets((prev) => prev.filter((b) => b.id !== basketId));
     } catch (err) {
       console.error('Failed to delete basket:', err);
@@ -347,7 +440,7 @@ export default function App() {
     if (!user) return;
     setSubmittingOffer(true);
     try {
-      const created = await contributePriceToPool(user, {
+      const created = await contributeSqlPriceOffer({
         regionCode: region.code,
         currency: region.currency,
         ...entry,
@@ -363,7 +456,7 @@ export default function App() {
 
   const handleDeleteOffer = async (entryId: string) => {
     try {
-      await deleteCommunityPriceEntry(entryId);
+      await deleteSqlPriceOffer(entryId);
       setCommunityOffers((prev) => prev.filter((o) => o.id !== entryId));
     } catch (err) {
       console.error('Failed to delete pool entry:', err);
@@ -445,6 +538,17 @@ export default function App() {
             </button>
             <button
               type="button"
+              onClick={() => setActiveTab('drive')}
+              className={`whitespace-nowrap shrink-0 py-1 border-b-2 transition-colors ${
+                activeTab === 'drive'
+                  ? 'text-[#141619] border-[#141619] font-semibold'
+                  : 'border-transparent hover:text-[#141619]'
+              }`}
+            >
+              Workspace
+            </button>
+            <button
+              type="button"
               onClick={() => setPlayStoreModalOpen(true)}
               className="whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent hover:text-[#141619] transition-colors"
             >
@@ -505,25 +609,38 @@ export default function App() {
               </p>
             </div>
 
-            {/* Cultural Region Switcher & Install Action */}
+            {/* Cultural Region Switcher, Active Search Location & Install Action */}
             <div className="flex flex-wrap items-center justify-between gap-3 pt-4 border-t border-slate-100">
-              <div className="flex items-center gap-2.5 min-w-0">
-                <Globe2 className="w-4 h-4 text-amber-600 shrink-0" />
-                <label htmlFor="region-switcher" className="text-xs font-semibold text-slate-600 whitespace-nowrap">
-                  Ülke Dokusu:
-                </label>
-                <select
-                  id="region-switcher"
-                  value={region.code}
-                  onChange={(e) => setRegionCode(e.target.value)}
-                  className="h-10 px-3 text-xs font-bold text-[#141619] bg-[#F7F8FA] border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-[#141619]"
+              <div className="flex flex-wrap items-center gap-2.5 min-w-0">
+                <div className="flex items-center gap-2 min-w-0">
+                  <Globe2 className="w-4 h-4 text-amber-600 shrink-0" />
+                  <label htmlFor="region-switcher" className="text-xs font-semibold text-slate-600 whitespace-nowrap">
+                    Ülke:
+                  </label>
+                  <select
+                    id="region-switcher"
+                    value={region.code}
+                    onChange={(e) => setRegionCode(e.target.value)}
+                    className="h-10 px-3 text-xs font-bold text-[#141619] bg-[#F7F8FA] border border-slate-200 rounded-xl focus:bg-white focus:outline-none focus:border-[#141619]"
+                  >
+                    {GLOBAL_REGIONS.map((r) => (
+                      <option key={r.code} value={r.code}>
+                        {r.nativeCountryName} — {r.culturalEdition} ({r.currencySymbol})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                <button
+                  type="button"
+                  onClick={() => setLocationModalOpen(true)}
+                  className="inline-flex items-center gap-2 h-10 px-3 rounded-xl bg-emerald-50 hover:bg-emerald-100 border border-emerald-200 text-xs font-semibold text-emerald-950 transition-colors max-w-full"
+                  title="Arama konumunu haritadan değiştir"
                 >
-                  {GLOBAL_REGIONS.map((r) => (
-                    <option key={r.code} value={r.code}>
-                      {r.nativeCountryName} — {r.culturalEdition} ({r.currencySymbol})
-                    </option>
-                  ))}
-                </select>
+                  <MapPin className="w-3.5 h-3.5 text-emerald-700 shrink-0" />
+                  <span className="truncate max-w-[170px] sm:max-w-[230px]">{locationLabel}</span>
+                  <span className="text-emerald-700 font-mono-num shrink-0">· {searchRadiusKm} km</span>
+                </button>
               </div>
 
               <PWAInstallButton onOpenPlayStoreGuide={() => setPlayStoreModalOpen(true)} />
@@ -599,6 +716,8 @@ export default function App() {
         {activeTab === 'basket' && (
           <BasketBuilder
             region={region}
+            locationLabel={locationLabel}
+            searchRadiusKm={searchRadiusKm}
             items={items}
             budget={budget}
             mode={mode}
@@ -638,6 +757,7 @@ export default function App() {
             }}
             onDeleteBasket={(id) => void handleDeleteBasket(id)}
             onGoToRoute={() => setActiveTab('route')}
+            onOpenLocationPicker={() => setLocationModalOpen(true)}
           />
         )}
 
@@ -662,9 +782,56 @@ export default function App() {
             storeGroups={optimized.storeGroups}
             userLocation={userLocation}
             locationLabel={locationLabel}
+            searchRadiusKm={searchRadiusKm}
             onUserLocationChange={(loc, label) => {
               setUserLocation(loc);
               setLocationLabel(label);
+              setLocationConfirmed(true);
+              try {
+                localStorage.setItem(
+                  LOCATION_STORAGE_KEY,
+                  JSON.stringify({
+                    regionCode: region.code,
+                    lat: loc.lat,
+                    lng: loc.lng,
+                    label,
+                    radiusKm: searchRadiusKm,
+                  })
+                );
+              } catch {
+                // Ignore storage quota errors
+              }
+            }}
+            onOpenLocationPicker={() => setLocationModalOpen(true)}
+          />
+        )}
+
+        {activeTab === 'drive' && (
+          <DrivePanel
+            accessToken={driveAccessToken}
+            userEmail={user?.email || ''}
+            isSigningIn={isSigningIn}
+            region={region}
+            budget={budget}
+            locationLabel={locationLabel}
+            items={items}
+            optimized={optimized}
+            onConnectDrive={handleSignIn}
+            onTokenExpired={() => {
+              clearDriveAccessToken();
+              setDriveAccessToken(null);
+            }}
+            onImportSnapshot={(snapshot) => {
+              if (snapshot.regionCode && snapshot.regionCode !== region.code) {
+                setRegionCode(snapshot.regionCode);
+              }
+              setItems(snapshot.items);
+              setBudget(snapshot.budget);
+              setActiveTab('basket');
+            }}
+            onImportBasketItems={(importedItems) => {
+              setItems(importedItems);
+              setActiveTab('basket');
             }}
           />
         )}
@@ -701,7 +868,7 @@ export default function App() {
         aria-label="Mobil navigasyon"
         className="md:hidden fixed bottom-0 left-0 right-0 z-40 bg-white/95 backdrop-blur-md border-t border-slate-200 pb-safe"
       >
-        <div className="grid grid-cols-4 h-16">
+        <div className="grid grid-cols-5 h-16">
           <button
             type="button"
             onClick={() => setActiveTab('basket')}
@@ -710,7 +877,7 @@ export default function App() {
             }`}
           >
             <ShoppingBasket className={`w-5 h-5 ${activeTab === 'basket' ? 'text-amber-600' : ''}`} />
-            <span className="text-[11px] leading-none">Sepet</span>
+            <span className="text-[10px] leading-none">Sepet</span>
           </button>
           <button
             type="button"
@@ -720,7 +887,7 @@ export default function App() {
             }`}
           >
             <Database className={`w-5 h-5 ${activeTab === 'pool' ? 'text-amber-600' : ''}`} />
-            <span className="text-[11px] leading-none">Havuz</span>
+            <span className="text-[10px] leading-none">Havuz</span>
           </button>
           <button
             type="button"
@@ -730,7 +897,17 @@ export default function App() {
             }`}
           >
             <MapPin className={`w-5 h-5 ${activeTab === 'route' ? 'text-emerald-600' : ''}`} />
-            <span className="text-[11px] leading-none">Rota</span>
+            <span className="text-[10px] leading-none">Rota</span>
+          </button>
+          <button
+            type="button"
+            onClick={() => setActiveTab('drive')}
+            className={`flex flex-col items-center justify-center gap-1 min-h-[44px] ${
+              activeTab === 'drive' ? 'text-[#141619] font-bold' : 'text-slate-500'
+            }`}
+          >
+            <FolderOpen className={`w-5 h-5 ${activeTab === 'drive' ? 'text-emerald-600' : ''}`} />
+            <span className="text-[10px] leading-none">Google</span>
           </button>
           <button
             type="button"
@@ -738,13 +915,61 @@ export default function App() {
             className="flex flex-col items-center justify-center gap-1 min-h-[44px] text-slate-500"
           >
             <Smartphone className="w-5 h-5" />
-            <span className="text-[11px] leading-none">Mağazalar</span>
+            <span className="text-[10px] leading-none">Mağaza</span>
           </button>
         </div>
       </nav>
 
       <OfflineIndicator />
       <PlayStoreModal open={playStoreModalOpen} onClose={() => setPlayStoreModalOpen(false)} />
+      <LocationPickerModal
+        open={locationModalOpen}
+        isFirstRun={!locationConfirmed}
+        region={region}
+        initialLocation={userLocation}
+        initialLabel={locationLabel}
+        initialRadiusKm={searchRadiusKm}
+        onRegionChange={(nextRegionCode) => setRegionCode(nextRegionCode)}
+        onConfirm={({ location, label, radiusKm }) => {
+          setUserLocation(location);
+          setLocationLabel(label);
+          setSearchRadiusKm(radiusKm);
+          setLocationConfirmed(true);
+          setLocationModalOpen(false);
+          try {
+            localStorage.setItem(
+              LOCATION_STORAGE_KEY,
+              JSON.stringify({
+                regionCode: region.code,
+                lat: location.lat,
+                lng: location.lng,
+                label,
+                radiusKm,
+              })
+            );
+          } catch {
+            // Ignore storage errors
+          }
+        }}
+        onClose={() => {
+          setLocationConfirmed(true);
+          setLocationModalOpen(false);
+          try {
+            localStorage.setItem(
+              LOCATION_STORAGE_KEY,
+              JSON.stringify({
+                regionCode: region.code,
+                lat: userLocation.lat,
+                lng: userLocation.lng,
+                label: locationLabel,
+                radiusKm: searchRadiusKm,
+              })
+            );
+          } catch {
+            // Ignore storage errors
+          }
+        }}
+      />
     </div>
   );
 }
