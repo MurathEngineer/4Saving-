@@ -1,0 +1,6 @@
+{
+  "name": "4Sving",
+  "description": "Multi-platform grocery price ranker, budget basket optimizer, and Google Maps shopping route planner with localized frugal cultural editions worldwide (Arı Fakirsen in Turkey).",
+  "requestFramePermissions": ["geolocation"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
