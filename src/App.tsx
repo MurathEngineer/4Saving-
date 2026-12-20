@@ -448,7 +448,7 @@ export default function App() {
               onClick={() => setPlayStoreModalOpen(true)}
               className="whitespace-nowrap shrink-0 py-1 border-b-2 border-transparent hover:text-[#141619] transition-colors"
             >
-              Play Store
+              Mağazalar
             </button>
           </nav>
 
@@ -682,7 +682,7 @@ export default function App() {
               onClick={() => setPlayStoreModalOpen(true)}
               className="hover:text-[#141619] transition-colors"
             >
-              Google Play Store (TWA) Kılavuzu
+              Google Play · App Store · AppGallery
             </button>
             <a
               href="https://cloud.google.com/maps-platform/terms?utm_campaign=gmp_mcp_codeassist_v1_aistudio"
@@ -738,7 +738,7 @@ export default function App() {
             className="flex flex-col items-center justify-center gap-1 min-h-[44px] text-slate-500"
           >
             <Smartphone className="w-5 h-5" />
-            <span className="text-[11px] leading-none">Play Store</span>
+            <span className="text-[11px] leading-none">Mağazalar</span>
           </button>
         </div>
       </nav>
